@@ -10,9 +10,12 @@ channel_secret=praxis-credential-broker-agent-channel
 anthropic_secret=praxis-credential-broker-anthropic-oauth
 # Optional: /mistral is served with it, and refused by Mistral without.
 mistral_secret=praxis-credential-broker-mistral-api-key
-proxy_image=${PRAXIS_PROXY_IMAGE-ghcr.io/cgwalters-bot/praxis-credential-broker-proxy:main}
-provider_codex_image=${PRAXIS_PROVIDER_CODEX_IMAGE-ghcr.io/cgwalters-bot/praxis-credential-broker-provider-codex:main}
-gateway_image=${PRAXIS_GATEWAY_IMAGE-ghcr.io/cgwalters-bot/praxis-credential-broker-gateway:main}
+# Immutable commit-tagged image variants exist for pinning.
+proxy_image=${PRAXIS_PROXY_IMAGE-ghcr.io/ckyrouac/praxis-credential-broker-proxy:main}
+provider_codex_image=${PRAXIS_PROVIDER_CODEX_IMAGE-ghcr.io/ckyrouac/praxis-credential-broker-provider-codex:main}
+gateway_image=${PRAXIS_GATEWAY_IMAGE-ghcr.io/ckyrouac/praxis-credential-broker-gateway:main}
+# Tailnet deployments set PRAXIS_PUBLISH to the host's tailnet IPv4.
+listen=${PRAXIS_PUBLISH:-127.0.0.1:18080}
 
 # Where the gateway reads the run registration policy (run-token-policy.yaml).
 policy_target=/etc/praxis-credential-broker/run-token-policy.yaml
@@ -68,7 +71,7 @@ check_no_config_mount() {
 # /anthropic/v1/messages, whose body validation would answer first.)
 anthropic_status() {
     curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 \
-        "http://127.0.0.1:$1/anthropic/v1/messages/count_tokens"
+        "http://$1/anthropic/v1/messages/count_tokens"
 }
 
 # POST /v1/runs without an OIDC token: 401 when runs can register, 503
@@ -76,7 +79,7 @@ anthropic_status() {
 # has `unproven`, so that a run registers without one.
 runs_status() {
     curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 \
-        --request POST "http://127.0.0.1:$1/v1/runs"
+        --request POST "http://$1/v1/runs"
 }
 
 remove_pod() {
@@ -109,11 +112,11 @@ case "$mode" in
         exit 0
         ;;
     health)
-        curl --fail --silent http://127.0.0.1:18080/healthz
+        curl --fail --silent "http://$listen/healthz"
         printf '\n'
-        [[ $(anthropic_status 18080) == 403 ]] || { echo 'Anthropic routes: not ready' >&2; exit 1; }
+        [[ $(anthropic_status "$listen") == 403 ]] || { echo 'Anthropic routes: not ready' >&2; exit 1; }
         echo 'Anthropic routes: ready'
-        case $(runs_status 18080) in
+        case $(runs_status "$listen") in
             401) echo 'run registration: ready' ;;
             400) echo 'run registration: ready, and OPEN: the policy has "unproven", so any client that reaches the port registers runs without proof' ;;
             503) echo 'run registration: no policy, so only pass-through requests are served' ;;
@@ -172,7 +175,7 @@ if [[ $mode == up ]]; then
     # shellcheck disable=SC2317
     cleanup() { remove_pod "$pod"; remove_socket "$socket_volume"; }
     trap cleanup EXIT INT TERM
-    podman pod create --name "$pod" --publish 127.0.0.1:18080:8081 >/dev/null
+    podman pod create --name "$pod" --publish "$listen:8081" >/dev/null
     common=(--pod "$pod" --user 65532:65532 --read-only --cap-drop=ALL --security-opt=no-new-privileges)
     # Praxis authenticates clients, by run token, and the proxy behind it is
     # reachable only in the pod, so it admits what Praxis forwards.
@@ -226,7 +229,7 @@ if [[ $mode == up ]]; then
     [[ $all_running == true ]] || fail_startup
     health_ready=false
     for _ in {1..30}; do
-        if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:18080/healthz >/dev/null; then
+        if curl --fail --silent --show-error --max-time 2 "http://$listen/healthz" >/dev/null; then
             health_ready=true
             break
         fi
@@ -238,7 +241,7 @@ if [[ $mode == up ]]; then
         [[ $all_running == true ]] || fail_startup
     done
     [[ $health_ready == true ]] || { echo 'native pod startup timed out waiting for healthz' >&2; fail_startup; }
-    [[ $(anthropic_status 18080) == 403 ]] || { echo 'native pod started without its Anthropic routes' >&2; fail_startup; }
+    [[ $(anthropic_status "$listen") == 403 ]] || { echo 'native pod started without its Anthropic routes' >&2; fail_startup; }
     echo 'Started praxis-credential-broker; healthz is ready.'
     trap - EXIT INT TERM
     exit 0
@@ -371,8 +374,8 @@ for _ in {1..30}; do [[ -S "$socket_dir/agent.sock" ]] && break; sleep 1; done
 socket_label=$(ls -Zd "$socket_dir/agent.sock")
 [[ $socket_label != *' ? '* ]]
 wait_ready
-[[ $(anthropic_status 18081) == 403 ]]
-[[ $(runs_status 18081) == 401 ]]
+[[ $(anthropic_status 127.0.0.1:18081) == 403 ]]
+[[ $(runs_status 127.0.0.1:18081) == 401 ]]
 # Nor does naming a run register it: the policy has no `unproven`.
 test "$(http_status -X POST -H 'x-run-id: pod-run' http://127.0.0.1:18081/v1/runs)" = 401
 curl --fail --silent http://127.0.0.1:18081/usage | grep -Fq unproven && exit 1
@@ -427,7 +430,7 @@ podman inspect "$test_pod-praxis" | grep -Fq "$test_anthropic_token" && exit 1
 test_policy=unproven-policy.yaml
 start_test_pod --volume "$test_dir/praxis.yaml:/etc/praxis/praxis.yaml:ro,Z"
 wait_ready
-[[ $(runs_status 18081) == 400 ]]
+[[ $(runs_status 127.0.0.1:18081) == 400 ]]
 curl --fail --silent http://127.0.0.1:18082/reset >/dev/null
 registration=$(curl --fail --silent -X POST -H "Authorization: Bearer $(test_jwt 2 "$test_workflow")" http://127.0.0.1:18081/v1/runs)
 run_token=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$registration")
